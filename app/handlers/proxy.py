@@ -1,7 +1,7 @@
 import logging
+from urllib.parse import urlsplit, urlunsplit
+
 import aiohttp
-import random
-from urllib.parse import urljoin
 from aiohttp import web
 
 from app.context import AppContext
@@ -14,30 +14,30 @@ class ProxyHandler:
         self.ctx = ctx
 
     async def handle(self, request: web.Request) -> web.Response:
-        target_server_base_url = self.ctx.balancer.select_host().name
-        request_id = random.randint(1, 2 ^ 16)
-
-        target_url = urljoin(target_server_base_url, request.match_info['path'])
-
+        upstream = urlsplit(self.ctx.balancer.select_host().name)
+        path = f"{upstream.path.rstrip('/')}/{request.rel_url.raw_path.lstrip('/')}"
+        target_url = urlunsplit((upstream.scheme, upstream.netloc, path, request.rel_url.raw_query_string, ''))
         data = await request.read()
-        params = request.rel_url.query
 
-        logger.info(f"REQUEST{request_id} {target_url}, {request.headers}, {request.method}, {data}, {params}")
-
-        async with aiohttp.ClientSession() as session:
-            async with session.request(
+        try:
+            async with aiohttp.ClientSession(auto_decompress=False) as session:
+                async with session.request(
                     request.method,
                     target_url,
                     headers=request.headers,
-                    params=params,
-                    data=data
-            ) as resp:
-                res = resp
-                raw = await res.read()
+                    data=data,
+                    allow_redirects=False,
+                ) as response:
+                    body = await response.read()
+                    headers = response.headers.copy()
+                    headers.popall('Transfer-Encoding', None)
+                    status = response.status
+        except TimeoutError:
+            logger.warning('Upstream request timed out')
+            raise web.HTTPGatewayTimeout() from None
+        except aiohttp.ClientError:
+            logger.warning('Upstream request failed')
+            raise web.HTTPBadGateway() from None
 
-        headers = dict(res.headers)
-        if 'Transfer-Encoding' in headers:
-            del headers['Transfer-Encoding']
-            headers["Content-Length"] = str(len(raw))
-        logger.info(f"RESPONSE{request_id} {res.status}, {raw}, {headers}")
-        return web.Response(body=raw, status=res.status, headers=headers)
+        logger.info('Upstream returned HTTP %d', status)
+        return web.Response(body=body, status=status, headers=headers)

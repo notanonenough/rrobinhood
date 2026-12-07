@@ -15,8 +15,8 @@ class AppContext:
 
     async def on_startup(self, app=None):
         config = self.yaml.parse()
-        logger.info(f"Read config: {config}")
         self.balancer = self.balancer_class(config["hosts"])
+        logger.info('Configured %d upstream servers', len(config['hosts']))
 
     async def on_shutdown(self, app=None):
         if issubclass(self.balancer_class, HealthCheckMixin):
